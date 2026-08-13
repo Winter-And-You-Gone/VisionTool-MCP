@@ -1,4 +1,4 @@
-import { readFile, stat, writeFile, mkdir, unlink, rm, readdir } from 'node:fs/promises';
+import { readFile, stat, writeFile, mkdir, unlink, rm } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
@@ -9,7 +9,6 @@ import { HttpProxyAgent, HttpsProxyAgent } from 'hpagent';
 
 import type {
   AnswerAboutImageInput,
-  ClaudePastedImageInput,
   CompareImagesInput,
   DescribeImageInput,
   ImageInput,
@@ -17,7 +16,7 @@ import type {
   OpencodePastedImageInput,
   UploadImageInput
 } from './schemas.js';
-import { supportedMimeTypes } from './schemas.js';
+import { supportedMimeTypes, type ReasoningEffortLevel } from './schemas.js';
 
 export type UploadResult = {
   tool: 'upload_image';
@@ -36,16 +35,6 @@ export type OpencodePastedImageResult = {
   filename: string | null;
   sessionId: string;
   timeCreated: number;
-  expiresAt: string;
-};
-
-export type ClaudePastedImageResult = {
-  tool: 'claude_pasted_image';
-  imageId: string;
-  path: string;
-  bytes: number;
-  mediaType: string;
-  sessionId: string;
   expiresAt: string;
 };
 
@@ -354,143 +343,6 @@ function parseDataUrl(url: string): { mediaType: string; base64: string } {
   return { mediaType, base64 };
 }
 
-export function claudeEnabled(): boolean {
-  if (isTruthyEnv(process.env.VISIONTOOL_ENABLE_CLAUDE)) {
-    return true;
-  }
-  return (process.env.CLAUDE_CODE_SESSION_ID?.trim() ?? '').length > 0;
-}
-
-const defaultClaudeMaxJsonlBytes = 100 * 1024 * 1024; // 100 MB
-
-function getClaudeProjectsDir(): string {
-  const explicit = process.env.VISIONTOOL_CLAUDE_PROJECTS_DIR?.trim();
-  if (explicit) {
-    return explicit;
-  }
-  return path.join(os.homedir(), '.claude', 'projects');
-}
-
-function escapeClaudeCwd(cwd: string): string {
-  return cwd.replace(/[^a-zA-Z0-9]/g, '-');
-}
-
-async function resolveClaudeTranscriptPath(projectsDir: string, sessionId: string): Promise<string | undefined> {
-  const escaped = escapeClaudeCwd(process.cwd());
-  const direct = path.join(projectsDir, escaped, `${sessionId}.jsonl`);
-  if (existsSync(direct)) {
-    return direct;
-  }
-  // Fallback: scan all project subdirectories for <sessionId>.jsonl (UUID collision is negligible).
-  let entries: string[];
-  try {
-    entries = await readdir(projectsDir);
-  } catch {
-    return undefined;
-  }
-  for (const entry of entries) {
-    const candidate = path.join(projectsDir, entry, `${sessionId}.jsonl`);
-    if (existsSync(candidate)) {
-      return candidate;
-    }
-  }
-  return undefined;
-}
-
-export async function claudePastedImage(_input: ClaudePastedImageInput): Promise<ClaudePastedImageResult> {
-  const sessionId = process.env.CLAUDE_CODE_SESSION_ID?.trim();
-  if (!sessionId) {
-    throw new Error(
-      'CLAUDE_CODE_SESSION_ID is not set. claude_pasted_image only works inside a Claude Code session (Claude Code exposes this env var to MCP servers). Set VISIONTOOL_ENABLE_CLAUDE=1 is not sufficient on its own.'
-    );
-  }
-
-  const projectsDir = getClaudeProjectsDir();
-  const transcriptPath = await resolveClaudeTranscriptPath(projectsDir, sessionId);
-  if (!transcriptPath || !existsSync(transcriptPath)) {
-    throw new Error(
-      `No transcript found for session ${sessionId} under ${projectsDir}. Set VISIONTOOL_CLAUDE_PROJECTS_DIR to the correct ~/.claude/projects path if it lives elsewhere.`
-    );
-  }
-
-  const statResult = await stat(transcriptPath);
-  const maxBytes = parsePositiveIntEnv('VISIONTOOL_CLAUDE_MAX_JSONL_BYTES', defaultClaudeMaxJsonlBytes);
-  if (statResult.size > maxBytes) {
-    throw new Error(
-      `Transcript ${transcriptPath} is ${statResult.size} bytes, exceeding VISIONTOOL_CLAUDE_MAX_JSONL_BYTES (${maxBytes}). Increase the limit or use a more recent session.`
-    );
-  }
-
-  const raw = await readFile(transcriptPath, 'utf8');
-  let lastImage: { mediaType: string; base64: string } | undefined;
-
-  for (const line of raw.split('\n')) {
-    const trimmed = line.trim();
-    if (!trimmed) {
-      continue;
-    }
-    let record: unknown;
-    try {
-      record = JSON.parse(trimmed);
-    } catch {
-      continue;
-    }
-    if (typeof record !== 'object' || record === null) {
-      continue;
-    }
-    const r = record as { type?: string; message?: { content?: unknown } };
-    if (r.type !== 'user') {
-      continue;
-    }
-    const content = r.message?.content;
-    if (!Array.isArray(content)) {
-      continue;
-    }
-    for (const part of content) {
-      if (typeof part !== 'object' || part === null) {
-        continue;
-      }
-      const p = part as { type?: string; source?: { type?: string; media_type?: string; data?: string } };
-      if (p.type !== 'image') {
-        continue;
-      }
-      const source = p.source;
-      if (!source || source.type !== 'base64') {
-        continue;
-      }
-      const mediaType = source.media_type;
-      const data = source.data;
-      if (!mediaType || !data) {
-        continue;
-      }
-      lastImage = { mediaType, base64: data };
-    }
-  }
-
-  if (!lastImage) {
-    throw new Error(
-      `No inline image found in the current Claude Code session transcript (${sessionId}). This tool only reads images pasted into the active conversation as base64; it does not fall back to other sessions.`
-    );
-  }
-
-  if (!supportedMimeTypeSet.has(lastImage.mediaType)) {
-    throw new Error(`Unsupported image media type "${lastImage.mediaType}" in Claude transcript. Supported: ${[...supportedMimeTypeSet].join(', ')}.`);
-  }
-
-  const buffer = Buffer.from(lastImage.base64, 'base64');
-  const { imageId, path: imagePath, bytes, expiresAt } = await registerUpload(buffer, lastImage.mediaType);
-
-  return {
-    tool: 'claude_pasted_image',
-    imageId,
-    path: imagePath,
-    bytes,
-    mediaType: lastImage.mediaType,
-    sessionId,
-    expiresAt: expiresAt.toISOString()
-  };
-}
-
 export async function describeImage(input: DescribeImageInput): Promise<VisionResult> {
   const image = await prepareImage(input.image);
   const prompt = [
@@ -500,7 +352,7 @@ export async function describeImage(input: DescribeImageInput): Promise<VisionRe
     input.instruction ? `Instruction: ${input.instruction}` : undefined
   ].filter(Boolean).join('\n');
 
-  return runVisionTool('describe_image', [image], prompt, input.maxTokens, input.model);
+  return runVisionTool('describe_image', [image], prompt, input.maxTokens, input.model, input.reasoningEffort);
 }
 
 export async function ocrImage(input: OcrImageInput): Promise<VisionResult> {
@@ -512,7 +364,7 @@ export async function ocrImage(input: OcrImageInput): Promise<VisionResult> {
     `Detail level: ${input.detail}.`
   ].filter(Boolean).join('\n');
 
-  return runVisionTool('ocr_image', [image], prompt, input.maxTokens, input.model);
+  return runVisionTool('ocr_image', [image], prompt, input.maxTokens, input.model, input.reasoningEffort);
 }
 
 export async function answerAboutImage(input: AnswerAboutImageInput): Promise<VisionResult> {
@@ -523,7 +375,7 @@ export async function answerAboutImage(input: AnswerAboutImageInput): Promise<Vi
     `Question: ${input.question}`
   ].join('\n');
 
-  return runVisionTool('answer_about_image', [image], prompt, input.maxTokens, input.model);
+  return runVisionTool('answer_about_image', [image], prompt, input.maxTokens, input.model, input.reasoningEffort);
 }
 
 export async function compareImages(input: CompareImagesInput): Promise<VisionResult> {
@@ -535,7 +387,7 @@ export async function compareImages(input: CompareImagesInput): Promise<VisionRe
     input.instruction ? `Instruction: ${input.instruction}` : undefined
   ].filter(Boolean).join('\n');
 
-  return runVisionTool('compare_images', [firstImage, secondImage], prompt, input.maxTokens, input.model);
+  return runVisionTool('compare_images', [firstImage, secondImage], prompt, input.maxTokens, input.model, input.reasoningEffort);
 }
 
 async function prepareImage(input: ImageInput): Promise<PreparedImage> {
@@ -603,10 +455,11 @@ async function runVisionTool(
   images: PreparedImage[],
   prompt: string,
   maxTokens: number,
-  modelOverride?: string
+  modelOverride?: string,
+  reasoningEffort?: ReasoningEffortLevel
 ): Promise<VisionResult> {
   const config = buildApiConfig(modelOverride);
-  const text = await callVisionApi(config, images, prompt, maxTokens);
+  const text = await callVisionApi(config, images, prompt, maxTokens, reasoningEffort);
   return {
     tool,
     model: config.model,
@@ -626,12 +479,13 @@ async function callVisionApi(
   config: ApiConfig,
   images: PreparedImage[],
   prompt: string,
-  maxTokens: number
+  maxTokens: number,
+  reasoningEffort?: ReasoningEffortLevel
 ): Promise<string> {
   const timeoutMs = getTimeoutMs();
   const maxAttempts = getRetryCount() + 1;
   let lastError: unknown;
-  const bodyStr = JSON.stringify(buildRequestBody(config, images, prompt, maxTokens));
+  const bodyStr = JSON.stringify(buildRequestBody(config, images, prompt, maxTokens, reasoningEffort));
   const headers = buildRequestHeaders(config);
 
   for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
@@ -785,13 +639,23 @@ function buildRequestHeaders(config: ApiConfig): Record<string, string> {
   };
 }
 
-function buildRequestBody(config: ApiConfig, images: PreparedImage[], prompt: string, maxTokens: number): Record<string, unknown> {
+function buildRequestBody(
+  config: ApiConfig,
+  images: PreparedImage[],
+  prompt: string,
+  maxTokens: number,
+  reasoningEffort?: ReasoningEffortLevel
+): Record<string, unknown> {
   if (config.apiFormat === 'openai') {
-    return {
+    const body: Record<string, unknown> = {
       model: config.model,
       max_tokens: maxTokens,
       messages: [{ role: 'user', content: buildOpenAIContent(images, prompt) }]
     };
+    if (reasoningEffort !== undefined) {
+      body.reasoning_effort = reasoningEffort;
+    }
+    return body;
   }
 
   if (config.apiFormat === 'gemini') {
@@ -799,19 +663,45 @@ function buildRequestBody(config: ApiConfig, images: PreparedImage[], prompt: st
     images.forEach((image) => {
       parts.push(toGeminiImageBlock(image) as Record<string, unknown>);
     });
-    return {
+    const body: Record<string, unknown> = {
       contents: [{ parts }],
       generationConfig: {
         maxOutputTokens: maxTokens
       }
     };
+    if (reasoningEffort !== undefined) {
+      body.generationConfig = {
+        ...(body.generationConfig as Record<string, unknown>),
+        reasoningConfig: { effort: reasoningEffort }
+      };
+    }
+    return body;
   }
 
-  return {
+  const body: Record<string, unknown> = {
     model: config.model,
     max_tokens: maxTokens,
     messages: [{ role: 'user', content: buildAnthropicContent(images, prompt) }]
   };
+  if (reasoningEffort !== undefined) {
+    const budget = effortToBudgetTokens(reasoningEffort, maxTokens);
+    if (budget !== null) {
+      body.thinking = {
+        type: 'enabled',
+        budget_tokens: budget
+      };
+    }
+  }
+  return body;
+}
+
+// Anthropic requires budget_tokens to be >= 1024 and < max_tokens. Scale the
+// requested effort down to 75% of maxTokens so the mapping stays valid, and
+// skip thinking entirely when no valid budget exists.
+function effortToBudgetTokens(effort: ReasoningEffortLevel, maxTokens: number): number | null {
+  const requested: Record<ReasoningEffortLevel, number> = { low: 1024, medium: 4096, high: 8192, xhigh: 16384 };
+  const budget = Math.min(requested[effort], Math.floor(maxTokens * 0.75));
+  return budget >= 1024 && budget < maxTokens ? budget : null;
 }
 
 function buildAnthropicContent(images: PreparedImage[], prompt: string): AnthropicContentBlock[] {

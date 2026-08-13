@@ -1,6 +1,5 @@
 import assert from 'node:assert/strict';
-import { rm, writeFile, mkdir, readFile } from 'node:fs/promises';
-import { existsSync } from 'node:fs';
+import { rm, writeFile } from 'node:fs/promises';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
@@ -52,7 +51,15 @@ async function withMockVisionServer<T>(callback: (context: { baseUrl: string; ca
         body: bodyText ? JSON.parse(bodyText) as Record<string, unknown> : {}
       });
       res.setHeader('content-type', 'application/json');
-      res.end(JSON.stringify({ content: [{ type: 'text', text: 'server-level result' }] }));
+      // The mock stands in for both API formats: OpenAI-style URLs get a
+      // choices payload, everything else gets an Anthropic-style payload.
+      const pathLower = (req.url ?? '').toLowerCase();
+      const openAiFormat = pathLower.endsWith('/chat/completions') || pathLower.includes('/chat/completions?');
+      if (openAiFormat) {
+        res.end(JSON.stringify({ choices: [{ message: { content: 'server-level result' } }] }));
+      } else {
+        res.end(JSON.stringify({ content: [{ type: 'text', text: 'server-level result' }] }));
+      }
     });
   });
 
@@ -86,9 +93,6 @@ function resetEnv(): void {
   delete process.env.VISIONTOOL_API_FORMAT;
   delete process.env.VISIONTOOL_BASE_URL;
   delete process.env.VISIONTOOL_MODEL;
-  delete process.env.CLAUDE_CODE_SESSION_ID;
-  delete process.env.VISIONTOOL_ENABLE_CLAUDE;
-  delete process.env.VISIONTOOL_CLAUDE_PROJECTS_DIR;
   delete process.env.VISIONTOOL_BLOCK_CALLER_PREFIXES;
 }
 
@@ -151,7 +155,7 @@ test('tools/call is open by default: no _caller_model required', async () => {
   resetEnv();
 
   await withMockVisionServer(async ({ baseUrl, calls }) => {
-    process.env.VISIONTOOL_BASE_URL = `${baseUrl}/anthropic/v1`;
+    process.env.VISIONTOOL_BASE_URL = `${baseUrl}/chat/completions`;
 
     await withMcpClient(async (client) => {
       const result = await client.callTool({
@@ -166,6 +170,8 @@ test('tools/call is open by default: no _caller_model required', async () => {
       assert.equal(result.isError, undefined);
       assert.equal(result.structuredContent?.tool, 'describe_image');
       assert.equal(calls.length, 1);
+      // reasoningEffort defaults to medium and is forwarded to the upstream body.
+      assert.equal(calls[0]?.body?.reasoning_effort, 'medium');
     });
   });
 });
@@ -237,110 +243,4 @@ test('VISIONTOOL_BLOCK_CALLER_PREFIXES blocks matching models and requires _call
       assert.equal(calls.length, 1);
     });
   });
-});
-
-// Minimal 1x1 transparent PNG.
-const tinyPngBase64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==';
-const tinyPngBytes = Buffer.from(tinyPngBase64, 'base64');
-
-function buildClaudeTranscriptLine(imageBase64: string, mediaType = 'image/png'): string {
-  return JSON.stringify({
-    type: 'user',
-    message: {
-      role: 'user',
-      content: [
-        { type: 'text', text: 'hi' },
-        { type: 'image', source: { type: 'base64', media_type: mediaType, data: imageBase64 } }
-      ]
-    }
-  });
-}
-
-test('claude_pasted_image extracts the latest inline image from the session transcript', async () => {
-  resetEnv();
-
-  const sessionId = 'test-session-uuid';
-  const projectsDir = path.join(os.tmpdir(), `visiontool-claude-projects-${Date.now()}`);
-  // Folder name must equal escapeClaudeCwd(process.cwd()) so the direct-path lookup hits.
-  const escapedCwd = process.cwd().replace(/[^a-zA-Z0-9]/g, '-');
-  const sessionDir = path.join(projectsDir, escapedCwd);
-  await mkdir(sessionDir, { recursive: true });
-
-  const transcriptPath = path.join(sessionDir, `${sessionId}.jsonl`);
-  // Two images; the tool must pick the last one (tinyPng).
-  await writeFile(
-    transcriptPath,
-    `${buildClaudeTranscriptLine(Buffer.from('AAAA').toString('base64'))}\n${buildClaudeTranscriptLine(tinyPngBase64)}\n`
-  );
-
-  try {
-    process.env.CLAUDE_CODE_SESSION_ID = sessionId;
-    process.env.VISIONTOOL_CLAUDE_PROJECTS_DIR = projectsDir;
-
-    await withMcpClient(async (client) => {
-      const list = await client.listTools();
-      assert.ok(list.tools.some((t) => t.name === 'claude_pasted_image'));
-
-      const result = await client.callTool({
-        name: 'claude_pasted_image',
-        arguments: { _caller_model: 'glm-4.5' }
-      });
-
-      assert.equal(result.isError, undefined);
-      assert.equal(result.structuredContent?.tool, 'claude_pasted_image');
-      assert.equal(result.structuredContent?.sessionId, sessionId);
-      assert.equal(result.structuredContent?.mediaType, 'image/png');
-      assert.equal(result.structuredContent?.bytes, tinyPngBytes.length);
-      assert.equal(existsSync(result.structuredContent?.path), true);
-      assert.deepEqual(await readFile(result.structuredContent?.path, null), tinyPngBytes);
-    });
-  } finally {
-    await rm(projectsDir, { recursive: true, force: true });
-  }
-});
-
-test('claude_pasted_image is not registered when CLAUDE_CODE_SESSION_ID is absent', async () => {
-  resetEnv();
-
-  await withMcpClient(async (client) => {
-    const list = await client.listTools();
-    assert.equal(list.tools.some((t) => t.name === 'claude_pasted_image'), false);
-
-    await assert.rejects(
-      () => client.callTool({
-        name: 'claude_pasted_image',
-        arguments: { _caller_model: 'glm-4.5' }
-      }),
-      /not enabled|MethodNotFound|claude_pasted_image/i
-    );
-  });
-});
-
-test('claude_pasted_image errors clearly when the transcript has no image', async () => {
-  resetEnv();
-
-  const sessionId = 'test-session-noimg';
-  const projectsDir = path.join(os.tmpdir(), `visiontool-claude-projects-${Date.now()}`);
-  const escapedCwd = process.cwd().replace(/[^a-zA-Z0-9]/g, '-');
-  const sessionDir = path.join(projectsDir, escapedCwd);
-  await mkdir(sessionDir, { recursive: true });
-  const transcriptPath = path.join(sessionDir, `${sessionId}.jsonl`);
-  await writeFile(transcriptPath, `${JSON.stringify({ type: 'user', message: { role: 'user', content: [{ type: 'text', text: 'no image here' }] } })}\n`);
-
-  try {
-    process.env.CLAUDE_CODE_SESSION_ID = sessionId;
-    process.env.VISIONTOOL_CLAUDE_PROJECTS_DIR = projectsDir;
-
-    await withMcpClient(async (client) => {
-      const result = await client.callTool({
-        name: 'claude_pasted_image',
-        arguments: { _caller_model: 'glm-4.5' }
-      });
-
-      assert.equal(result.isError, true);
-      assert.match(result.content[0]?.text ?? '', /No inline image/);
-    });
-  } finally {
-    await rm(projectsDir, { recursive: true, force: true });
-  }
 });

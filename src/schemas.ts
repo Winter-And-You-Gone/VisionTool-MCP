@@ -2,6 +2,8 @@ import { z } from 'zod';
 
 export const supportedMimeTypes = ['image/png', 'image/jpeg', 'image/webp', 'image/gif'] as const;
 export const detailLevels = ['low', 'medium', 'high'] as const;
+export const reasoningEffortLevels = ['low', 'medium', 'high', 'xhigh'] as const;
+export type ReasoningEffortLevel = (typeof reasoningEffortLevels)[number];
 
 const maxPromptLength = 8000;
 const maxBase64Length = 8_000_000;
@@ -34,15 +36,11 @@ export const opencodePastedImageSchema = z.object({
 }).strict();
 export type OpencodePastedImageInput = z.infer<typeof opencodePastedImageSchema>;
 
-export const claudePastedImageSchema = z.object({
-  _caller_model: z.string().min(1).optional()
-}).strict();
-export type ClaudePastedImageInput = z.infer<typeof claudePastedImageSchema>;
-
 const commonVisionOptionsSchema = z.object({
   detail: z.enum(detailLevels).optional().default('medium'),
   maxTokens: z.number().int().min(128).max(4096).optional().default(1024),
   model: z.string().min(1).optional(),
+  reasoningEffort: z.enum(reasoningEffortLevels).optional().default('medium'),
   _caller_model: z.string().min(1).optional()
 }).strict();
 
@@ -53,6 +51,7 @@ export const describeImageSchema = z.object({
   detail: commonVisionOptionsSchema.shape.detail,
   maxTokens: commonVisionOptionsSchema.shape.maxTokens,
   model: commonVisionOptionsSchema.shape.model,
+  reasoningEffort: commonVisionOptionsSchema.shape.reasoningEffort,
   _caller_model: commonVisionOptionsSchema.shape._caller_model
 }).strict();
 
@@ -63,6 +62,7 @@ export const ocrImageSchema = z.object({
   detail: commonVisionOptionsSchema.shape.detail,
   maxTokens: commonVisionOptionsSchema.shape.maxTokens.default(2048),
   model: commonVisionOptionsSchema.shape.model,
+  reasoningEffort: commonVisionOptionsSchema.shape.reasoningEffort,
   _caller_model: commonVisionOptionsSchema.shape._caller_model
 }).strict();
 
@@ -72,6 +72,7 @@ export const answerAboutImageSchema = z.object({
   detail: commonVisionOptionsSchema.shape.detail,
   maxTokens: commonVisionOptionsSchema.shape.maxTokens,
   model: commonVisionOptionsSchema.shape.model,
+  reasoningEffort: commonVisionOptionsSchema.shape.reasoningEffort,
   _caller_model: commonVisionOptionsSchema.shape._caller_model
 }).strict();
 
@@ -82,6 +83,7 @@ export const compareImagesSchema = z.object({
   detail: commonVisionOptionsSchema.shape.detail,
   maxTokens: commonVisionOptionsSchema.shape.maxTokens.default(1536),
   model: commonVisionOptionsSchema.shape.model,
+  reasoningEffort: commonVisionOptionsSchema.shape.reasoningEffort,
   _caller_model: commonVisionOptionsSchema.shape._caller_model
 }).strict();
 
@@ -114,6 +116,7 @@ const commonProperties = {
   detail: { type: 'string', enum: detailLevels, default: 'medium', description: 'How much visual detail to request from the vision model.' },
   maxTokens: { type: 'integer', minimum: 128, maximum: 4096, default: 1024 },
   model: { type: 'string', description: 'Optional provider model override. Defaults to VISIONTOOL_MODEL or the selected provider default.' },
+  reasoningEffort: { type: 'string', enum: reasoningEffortLevels, default: 'medium', description: 'Reasoning effort for the upstream model (default medium). Passed as reasoning_effort (OpenAI) or thinking budget (Anthropic).' },
   _caller_model: { type: 'string', description: '可选。调用方模型名；仅在设置了 VISIONTOOL_BLOCK_CALLER_PREFIXES 时用于黑名单校验。' }
 } as const;
 
@@ -240,28 +243,5 @@ export const opencodePastedImageResultOutputSchema = {
     expiresAt: { type: 'string', description: 'ISO timestamp when the extracted image will be auto-deleted.' }
   },
   required: ['tool', 'imageId', 'path', 'bytes', 'mediaType', 'filename', 'sessionId', 'timeCreated', 'expiresAt'],
-  additionalProperties: false
-} as const;
-
-export const claudePastedImageToolInputSchema = {
-  type: 'object',
-  properties: {
-    _caller_model: commonProperties._caller_model
-  },
-  additionalProperties: false
-} as const;
-
-export const claudePastedImageResultOutputSchema = {
-  type: 'object',
-  properties: {
-    tool: { type: 'string', description: 'Tool that produced this result.' },
-    imageId: { type: 'string', description: 'Image ID to use in subsequent vision calls (describe_image, ocr_image, answer_about_image, compare_images).' },
-    path: { type: 'string', description: 'Local path where the extracted image was saved.' },
-    bytes: { type: 'integer', minimum: 0, description: 'Image size in bytes.' },
-    mediaType: { type: 'string', description: 'Detected image MIME type.' },
-    sessionId: { type: 'string', description: 'Claude Code session ID the image was read from.' },
-    expiresAt: { type: 'string', description: 'ISO timestamp when the extracted image will be auto-deleted.' }
-  },
-  required: ['tool', 'imageId', 'path', 'bytes', 'mediaType', 'sessionId', 'expiresAt'],
   additionalProperties: false
 } as const;
