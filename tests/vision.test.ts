@@ -1,11 +1,20 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 
-import { answerAboutImage, compareImages, describeImage, ocrImage } from '../src/vision.js';
+import {
+  answerAboutImage,
+  cleanUpAllUploads,
+  compareImages,
+  describeImage,
+  ocrImage,
+  opencodePastedImage,
+  uploadImage
+} from '../src/vision.js';
 
 type HttpCall = {
   url: string;
@@ -125,6 +134,9 @@ function resetEnv(): void {
   delete process.env.VISIONTOOL_ALLOW_PRIVATE_URLS;
   delete process.env.VISIONTOOL_PROXY_URL;
   delete process.env.VISIONTOOL_DISABLE_PROXY_FALLBACK;
+  delete process.env.VISIONTOOL_ENABLE_OPENCODE;
+  delete process.env.VISIONTOOL_OPENCODE_DB;
+  delete process.env.VISIONTOOL_UPLOAD_TTL_MS;
   delete process.env.OPENAI_API_KEY;
   delete process.env.GEMINI_API_KEY;
 }
@@ -505,7 +517,7 @@ test('describeImage supports OpenAI-compatible chat completions format', async (
   delete process.env.ANTHROPIC_API_KEY;
   process.env.OPENAI_API_KEY = 'openai-key';
   process.env.VISIONTOOL_API_FORMAT = 'openai';
-  process.env.VISIONTOOL_MODEL = 'gpt-4o-mini';
+  process.env.VISIONTOOL_MODEL = 'gpt-5.6-terra';
   const rawBase64 = Buffer.from('openai-image').toString('base64');
 
   await withMockVisionServer(
@@ -521,7 +533,7 @@ test('describeImage supports OpenAI-compatible chat completions format', async (
 
       assert.equal(value.text, 'openai result');
       assert.equal(value.apiFormat, 'openai');
-      assert.equal(value.model, 'gpt-4o-mini');
+      assert.equal(value.model, 'gpt-5.6-terra');
       assert.equal(calls[0]?.path, '/v1/chat/completions');
       assert.equal(calls[0]?.headers.authorization, 'Bearer openai-key');
 
@@ -758,4 +770,102 @@ test('describeImage reports diagnostic details when OpenAI API returns no text c
       assert.match(caught!.message, /response body:/);
     }
   );
+});
+
+test('answerAboutImage rejects IPv4-mapped IPv6 private URLs', async () => {
+  resetEnv();
+
+  await withMockVisionServer(
+    () => ({ body: anthropicSuccessBody('should not be called') }),
+    async ({ baseUrl, calls }) => {
+      process.env.VISIONTOOL_BASE_URL = `${baseUrl}/anthropic/v1`;
+
+      // ::ffff:127.0.0.1, ::ffff:7f00:1 (shorthand) and ::ffff:a00:1 (= 10.0.0.1)
+      // are all IPv4 addresses in IPv6 clothing and must be rejected.
+      for (const url of [
+        'http://[::ffff:127.0.0.1]/image.png',
+        'http://[::ffff:7f00:1]/image.png',
+        'http://[::ffff:a00:1]/image.png'
+      ]) {
+        await assert.rejects(
+          () => answerAboutImage({ image: { url }, question: 'What is visible?', detail: 'medium', maxTokens: 256 }),
+          /looks private or local/
+        );
+      }
+
+      // A public IPv4-mapped address is still allowed.
+      const value = await answerAboutImage({
+        image: { url: 'http://[::ffff:8.8.8.8]/image.png' },
+        question: 'What is visible?',
+        detail: 'medium',
+        maxTokens: 256
+      });
+      assert.equal(value.text, 'should not be called');
+      assert.equal(calls.length, 1);
+    }
+  );
+});
+
+test('uploadImage stores same-filename uploads at distinct paths', async () => {
+  resetEnv();
+
+  const first = await uploadImage({ base64: Buffer.from('first').toString('base64'), mediaType: 'image/png', filename: 'shot.png' });
+  const second = await uploadImage({ base64: Buffer.from('second').toString('base64'), mediaType: 'image/png', filename: 'shot.png' });
+
+  try {
+    assert.notEqual(first.imageId, second.imageId);
+    assert.notEqual(first.path, second.path);
+    assert.match(path.basename(first.path), /^[0-9a-f-]{36}-shot\.png$/u);
+    assert.equal((await readFile(first.path)).toString(), 'first');
+    assert.equal((await readFile(second.path)).toString(), 'second');
+  } finally {
+    await cleanUpAllUploads();
+  }
+});
+
+test('opencodePastedImage extracts the latest pasted image from the active session only', async () => {
+  resetEnv();
+  const dbDir = await mkdtemp(path.join(os.tmpdir(), 'visiontool-db-'));
+  const dbPath = path.join(dbDir, 'opencode.db');
+  const db = new DatabaseSync(dbPath);
+
+  try {
+    db.exec('CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER);');
+    db.exec('CREATE TABLE part (id TEXT PRIMARY KEY, session_id TEXT, message_id TEXT, data TEXT, time_created INTEGER);');
+
+    const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+    const dataUrl = `data:image/png;base64,${pngBytes.toString('base64')}`;
+
+    // ses_b has the newest message and a pasted image; ses_a has an older image.
+    db.prepare('INSERT INTO message (id, session_id, time_created) VALUES (?, ?, ?)').run('m1', 'ses_a', 1000);
+    db.prepare('INSERT INTO message (id, session_id, time_created) VALUES (?, ?, ?)').run('m2', 'ses_b', 2000);
+    db.prepare('INSERT INTO part (id, session_id, message_id, data, time_created) VALUES (?, ?, ?, ?, ?)')
+      .run('p1', 'ses_a', 'm1', JSON.stringify({ type: 'file', url: dataUrl, filename: 'old.png', mime: 'image/png' }), 900);
+    db.prepare('INSERT INTO part (id, session_id, message_id, data, time_created) VALUES (?, ?, ?, ?, ?)')
+      .run('p2', 'ses_b', 'm2', JSON.stringify({ type: 'file', url: dataUrl, filename: 'paste.png', mime: 'image/png' }), 1900);
+
+    process.env.VISIONTOOL_OPENCODE_DB = dbPath;
+
+    const result = await opencodePastedImage({});
+
+    assert.equal(result.sessionId, 'ses_b');
+    assert.equal(result.mediaType, 'image/png');
+    assert.equal(result.filename, 'paste.png');
+    assert.equal(result.bytes, pngBytes.length);
+    assert.deepEqual(await readFile(result.path), pngBytes);
+    // Upload path is namespaced by imageId (no filename collisions).
+    assert.equal(path.basename(result.path).startsWith(result.imageId), true);
+
+    // A newer session without any pasted image must error instead of falling
+    // back to an older session's image.
+    db.prepare('INSERT INTO message (id, session_id, time_created) VALUES (?, ?, ?)').run('m3', 'ses_c', 3000);
+    await assert.rejects(
+      () => opencodePastedImage({}),
+      /No pasted image found/
+    );
+  } finally {
+    db.close();
+    await rm(dbDir, { recursive: true, force: true });
+    await cleanUpAllUploads();
+  }
 });

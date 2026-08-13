@@ -38,21 +38,18 @@ import {
   ocrImage,
   opencodeEnabled,
   opencodePastedImage,
-  type VisionResult,
-  type UploadResult,
-  type OpencodePastedImageResult,
   uploadImage
 } from './vision.js';
 
 const moduleRoot = path.dirname(fileURLToPath(import.meta.url));
 const runtimeRoot = ['dist', 'src'].includes(path.basename(moduleRoot)) ? path.dirname(moduleRoot) : moduleRoot;
 
-// Load .env from the project root and let it override any client-injected env.
-// MCP clients cache server config in memory and may relaunch with stale env
-// even after their config file is edited; override:true makes .env the single
-// source of truth so the server always reflects the project file, not a cached
-// copy of the client's. Per-client env blocks can no longer override .env - edit
-// .env directly to change config.
+// Load configuration from the project-root .env only. Config lives in .env and
+// nowhere else: override:true makes .env the single source of truth, so MCP
+// client "env" blocks and other injected variables cannot silently change
+// server behavior (clients cache config in memory and may relaunch with stale
+// env even after their config file is edited). Edit .env directly to change
+// configuration.
 loadDotenv({ path: path.join(runtimeRoot, '.env'), override: true });
 
 const packageVersion = readPackageVersion();
@@ -75,12 +72,12 @@ const usageGuard = '【护栏】仅当你无法直接看到图片时调用（例
 // that can already see an image should not call these tools - that judgement is
 // in the tool descriptions, not enforced by identity). Only when an operator
 // wants a hard guarantee that a specific model family never routes here do they
-// set VISIONTOOL_BLOCK_CALLER_PREFIXES; in that case _caller_model becomes
+// set VISIONTOOL_BLOCK_CALLER_SUBSTRINGS; in that case _caller_model becomes
 // mandatory and any caller whose model id contains a blocked substring is
-// rejected. Matching is substring-based so "gpt" blocks "gpt-4o",
-// "opencode/gpt-5.5", and "azure-gpt-5" alike.
+// rejected. Matching is substring-based (despite the legacy "prefix" idea) so
+// "gpt" blocks "gpt-4o", "opencode/gpt-5.5", and "azure-gpt-5" alike.
 export function assertCallerNotBlocked(callerModel: unknown): void {
-  const rawBlocked = process.env.VISIONTOOL_BLOCK_CALLER_PREFIXES?.trim();
+  const rawBlocked = process.env.VISIONTOOL_BLOCK_CALLER_SUBSTRINGS?.trim();
   if (!rawBlocked) {
     return; // No blocklist configured: open by default.
   }
@@ -89,7 +86,7 @@ export function assertCallerNotBlocked(callerModel: unknown): void {
   if (!caller) {
     throw new McpError(
       ErrorCode.InvalidParams,
-      '_caller_model is required because VISIONTOOL_BLOCK_CALLER_PREFIXES is set. Identify your model so it can be checked against the blocklist.'
+      '_caller_model is required because VISIONTOOL_BLOCK_CALLER_SUBSTRINGS is set. Identify your model so it can be checked against the blocklist.'
     );
   }
   const callerLower = caller.toLowerCase();
@@ -97,7 +94,7 @@ export function assertCallerNotBlocked(callerModel: unknown): void {
   if (blocked) {
     throw new McpError(
       ErrorCode.InvalidParams,
-      `Caller model "${caller}" is blocked by VISIONTOOL_BLOCK_CALLER_PREFIXES (${substrings.map((p) => `"${p}"`).join(', ')}).`
+      `Caller model "${caller}" is blocked by VISIONTOOL_BLOCK_CALLER_SUBSTRINGS (${substrings.map((p) => `"${p}"`).join(', ')}).`
     );
   }
 }
@@ -185,7 +182,7 @@ async function handleToolCall(name: string, args: unknown): Promise<CallToolResu
 
     switch (name) {
       case 'upload_image':
-        return jsonUploadResult(await uploadImage(parseArgs(uploadImageSchema, args)));
+        return jsonResult(await uploadImage(parseArgs(uploadImageSchema, args)));
       case 'describe_image':
         return jsonResult(await describeImage(parseArgs(describeImageSchema, args)));
       case 'ocr_image':
@@ -201,7 +198,7 @@ async function handleToolCall(name: string, args: unknown): Promise<CallToolResu
             'opencode_pasted_image is not enabled. Set VISIONTOOL_ENABLE_OPENCODE=1 or VISIONTOOL_OPENCODE_DB to the opencode.db path to enable it.'
           );
         }
-        return jsonOpencodeResult(await opencodePastedImage(parseArgs(opencodePastedImageSchema, args)));
+        return jsonResult(await opencodePastedImage(parseArgs(opencodePastedImageSchema, args)));
       default:
         throw new McpError(ErrorCode.MethodNotFound, `Unknown tool: ${name}`);
     }
@@ -238,31 +235,7 @@ function asOutputSchema(schema: unknown): NonNullable<Tool['outputSchema']> {
   return structuredClone(schema) as NonNullable<Tool['outputSchema']>;
 }
 
-function jsonResult(value: VisionResult): CallToolResult {
-  return {
-    structuredContent: value as unknown as Record<string, unknown>,
-    content: [
-      {
-        type: 'text',
-        text: JSON.stringify(value, null, 2)
-      }
-    ]
-  };
-}
-
-function jsonUploadResult(value: UploadResult): CallToolResult {
-  return {
-    structuredContent: value as unknown as Record<string, unknown>,
-    content: [
-      {
-        type: 'text',
-        text: JSON.stringify(value, null, 2)
-      }
-    ]
-  };
-}
-
-function jsonOpencodeResult(value: OpencodePastedImageResult): CallToolResult {
+function jsonResult<T extends { tool: string }>(value: T): CallToolResult {
   return {
     structuredContent: value as unknown as Record<string, unknown>,
     content: [

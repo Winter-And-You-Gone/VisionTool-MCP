@@ -93,7 +93,7 @@ function resetEnv(): void {
   delete process.env.VISIONTOOL_API_FORMAT;
   delete process.env.VISIONTOOL_BASE_URL;
   delete process.env.VISIONTOOL_MODEL;
-  delete process.env.VISIONTOOL_BLOCK_CALLER_PREFIXES;
+  delete process.env.VISIONTOOL_BLOCK_CALLER_SUBSTRINGS;
 }
 
 test('tools/list exposes output schemas and safety annotations', async () => {
@@ -176,12 +176,12 @@ test('tools/call is open by default: no _caller_model required', async () => {
   });
 });
 
-test('VISIONTOOL_BLOCK_CALLER_PREFIXES blocks matching models and requires _caller_model', async () => {
+test('VISIONTOOL_BLOCK_CALLER_SUBSTRINGS blocks matching models and requires _caller_model', async () => {
   resetEnv();
 
   await withMockVisionServer(async ({ baseUrl, calls }) => {
     process.env.VISIONTOOL_BASE_URL = `${baseUrl}/anthropic/v1`;
-    process.env.VISIONTOOL_BLOCK_CALLER_PREFIXES = 'claude,gpt';
+    process.env.VISIONTOOL_BLOCK_CALLER_SUBSTRINGS = 'claude,gpt';
 
     await withMcpClient(async (client) => {
       // Blocked model is rejected before any upstream call.

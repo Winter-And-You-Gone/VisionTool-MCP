@@ -15,7 +15,7 @@
     "inspect": "npx @modelcontextprotocol/inspector node dist/index.js"
   },
   "engines": {
-    "node": ">=20"
+    "node": ">=22.5.0"
   },
   "keywords": [
     "mcp",

@@ -1,4 +1,4 @@
-import { readFile, stat, writeFile, mkdir, unlink, rm } from 'node:fs/promises';
+import { readFile, stat, writeFile, mkdir, unlink, rm, readdir } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
@@ -118,7 +118,7 @@ type ApiResponseBody = AnthropicMessageResponse & OpenAIChatCompletionResponse &
 type RequestAgent = http.Agent | https.Agent;
 
 const defaultAnthropicModel = 'claude-opus-4-8';
-const defaultOpenAIModel = 'gpt-4o-mini';
+const defaultOpenAIModel = 'gpt-5.6-terra';
 const defaultGeminiModel = 'gemini-2.5-flash';
 const defaultAnthropicBaseUrl = 'https://api.anthropic.com';
 const defaultOpenAIBaseUrl = 'https://api.openai.com';
@@ -130,7 +130,6 @@ const defaultRetryBaseMs = 250;
 const maxRetryCount = 5;
 const retryableStatuses = new Set([408, 409, 425, 429, 500, 502, 503, 504]);
 const supportedMimeTypeSet = new Set<string>(supportedMimeTypes);
-const defaultProxyUrl = 'http://127.0.0.1:7890';
 
 // Cache proxy agents to avoid recreating them while still honoring protocol differences.
 let httpProxyAgent: HttpProxyAgent | undefined;
@@ -150,11 +149,42 @@ const uploadedImages = new Map<string, { path: string; expiresAt: Date }>();
 const uploadedImagesDir = path.join(os.tmpdir(), 'visiontool-mcp-uploads');
 const defaultUploadTtlMs = 30 * 60 * 1000; // 30 minutes
 
+// Lazy one-time setup: create the upload dir and remove files left behind by
+// previous server processes (the in-memory uploadedImages map knows nothing
+// about them, so they would otherwise leak forever on disk). The directory is
+// re-created on demand if it was deleted (e.g. by cleanUpAllUploads), but the
+// orphan sweep itself only ever runs once per process.
+let uploadDirReady: Promise<void> | undefined;
+
 async function ensureUploadDir(): Promise<string> {
   if (!existsSync(uploadedImagesDir)) {
     await mkdir(uploadedImagesDir, { recursive: true, mode: 0o700 });
   }
+  if (!uploadDirReady) {
+    uploadDirReady = removeOrphanUploads();
+  }
+  await uploadDirReady;
   return uploadedImagesDir;
+}
+
+async function removeOrphanUploads(): Promise<void> {
+  try {
+    const knownPaths = new Set([...uploadedImages.values()].map((info) => info.path));
+    const entries = await readdir(uploadedImagesDir);
+    await Promise.all(
+      entries.map((name) => {
+        const fullPath = path.join(uploadedImagesDir, name);
+        if (!knownPaths.has(fullPath)) {
+          return unlink(fullPath).catch(() => {
+            // Ignore cleanup errors
+          });
+        }
+        return undefined;
+      })
+    );
+  } catch {
+    // Directory missing or unreadable: nothing to clean.
+  }
 }
 
 export async function uploadImage(input: UploadImageInput): Promise<UploadResult> {
@@ -178,7 +208,9 @@ async function registerUpload(buffer: Buffer, mediaType: string, filename?: stri
   const uploadDir = await ensureUploadDir();
   const name = filename ? sanitizeFilename(filename) : imageId;
   const hasExt = ext.length > 0 && name.toLowerCase().endsWith(ext.toLowerCase());
-  const imagePath = path.join(uploadDir, hasExt ? name : `${name}${ext}`);
+  // Prefix with imageId so two uploads sharing the same filename never collide
+  // on disk (and expiring one can never delete the other's file).
+  const imagePath = path.join(uploadDir, hasExt ? `${imageId}-${name}` : `${imageId}-${name}${ext}`);
 
   await writeFile(imagePath, buffer, { mode: 0o600 });
 
@@ -497,7 +529,7 @@ async function callVisionApi(
         const message = body.error?.message ?? `${formatApiName(config.apiFormat)} API request failed with HTTP ${response.status}.`;
         if (retryableStatuses.has(response.status) && attempt < maxAttempts - 1) {
           lastError = new Error(message);
-          await waitBeforeRetry(attempt, timeoutMs);
+          await waitBeforeRetry(attempt);
           continue;
         }
         throw new Error(message);
@@ -512,7 +544,7 @@ async function callVisionApi(
     } catch (error) {
       if (isRetryableNetworkError(error) && attempt < maxAttempts - 1) {
         lastError = error;
-        await waitBeforeRetry(attempt, timeoutMs);
+        await waitBeforeRetry(attempt);
         continue;
       }
 
@@ -697,7 +729,10 @@ function buildRequestBody(
 
 // Anthropic requires budget_tokens to be >= 1024 and < max_tokens. Scale the
 // requested effort down to 75% of maxTokens so the mapping stays valid, and
-// skip thinking entirely when no valid budget exists.
+// skip thinking entirely when no valid budget exists. With the default
+// maxTokens of 2048, low/medium/high/xhigh all produce a valid budget
+// (1024/1536/1536/1536), so the default reasoningEffort is never silently
+// dropped.
 function effortToBudgetTokens(effort: ReasoningEffortLevel, maxTokens: number): number | null {
   const requested: Record<ReasoningEffortLevel, number> = { low: 1024, medium: 4096, high: 8192, xhigh: 16384 };
   const budget = Math.min(requested[effort], Math.floor(maxTokens * 0.75));
@@ -1060,7 +1095,7 @@ function parseNonNegativeIntEnv(name: string, fallback: number): number {
   return Number.isFinite(value) && value >= 0 ? value : fallback;
 }
 
-async function waitBeforeRetry(attempt: number, timeoutMs: number): Promise<void> {
+async function waitBeforeRetry(attempt: number): Promise<void> {
   const delayMs = getRetryBaseMs() * (2 ** attempt);
   if (delayMs <= 0) {
     return;
@@ -1071,14 +1106,17 @@ async function waitBeforeRetry(attempt: number, timeoutMs: number): Promise<void
   });
 }
 
+// Proxy fallback is opt-in only: it never guesses a local proxy port. Without
+// VISIONTOOL_PROXY_URL / HTTPS_PROXY / HTTP_PROXY set, network errors are
+// reported as-is instead of being retried through a possibly unrelated local
+// service (which would receive the API-keyed request).
 function getProxyUrl(): string | undefined {
   if (isTruthyEnv(process.env.VISIONTOOL_DISABLE_PROXY_FALLBACK)) {
     return undefined;
   }
   return process.env.VISIONTOOL_PROXY_URL?.trim()
     || process.env.HTTPS_PROXY?.trim()
-    || process.env.HTTP_PROXY?.trim()
-    || defaultProxyUrl;
+    || process.env.HTTP_PROXY?.trim();
 }
 
 function getProxyAgent(protocol: string): RequestAgent {
@@ -1204,26 +1242,56 @@ function isPrivateOrLocalHost(hostname: string): boolean {
     return true;
   }
 
-  const ipv4Parts = host.split('.');
-  if (ipv4Parts.length === 4 && ipv4Parts.every((part) => /^\d+$/u.test(part))) {
-    const octets = ipv4Parts.map((part) => Number.parseInt(part, 10));
-    if (octets.some((octet) => octet < 0 || octet > 255)) {
-      return false;
-    }
-    const first = octets[0];
-    const second = octets[1];
-    if (first === undefined || second === undefined) {
-      return false;
-    }
-    return first === 10
-      || first === 127
-      || first === 0
-      || (first === 169 && second === 254)
-      || (first === 172 && second >= 16 && second <= 31)
-      || (first === 192 && second === 168);
+  // IPv4-mapped IPv6 (e.g. [::ffff:127.0.0.1] or the shorthand [::ffff:7f00:1])
+  // is an IPv4 address in disguise. The WHATWG URL parser does not normalize
+  // these, so check them explicitly against the IPv4 rules.
+  const mapped = mappedIpv4FromHost(host);
+  if (mapped !== undefined) {
+    return isPrivateIPv4(mapped);
+  }
+
+  if (isDottedIPv4(host)) {
+    return isPrivateIPv4(host);
   }
 
   return host.startsWith('fc') || host.startsWith('fd') || host.startsWith('fe80:');
+}
+
+function isDottedIPv4(host: string): boolean {
+  return /^\d{1,3}(?:\.\d{1,3}){3}$/u.test(host);
+}
+
+function mappedIpv4FromHost(host: string): string | undefined {
+  const match = /^::ffff:((?:\d{1,3}\.){3}\d{1,3}|[0-9a-f]{1,4}(?::[0-9a-f]{1,4})?)$/u.exec(host);
+  if (!match?.[1]) {
+    return undefined;
+  }
+  const raw = match[1];
+  if (raw.includes('.')) {
+    return raw;
+  }
+  const [highRaw, lowRaw] = raw.split(':');
+  const high = Number.parseInt(highRaw ?? '0', 16);
+  const low = Number.parseInt(lowRaw ?? '0', 16);
+  return `${(high >> 8) & 0xff}.${high & 0xff}.${(low >> 8) & 0xff}.${low & 0xff}`;
+}
+
+function isPrivateIPv4(host: string): boolean {
+  const octets = host.split('.').map((part) => Number.parseInt(part, 10));
+  if (octets.some((octet) => octet < 0 || octet > 255)) {
+    return false;
+  }
+  const first = octets[0];
+  const second = octets[1];
+  if (first === undefined || second === undefined) {
+    return false;
+  }
+  return first === 10
+    || first === 127
+    || first === 0
+    || (first === 169 && second === 254)
+    || (first === 172 && second >= 16 && second <= 31)
+    || (first === 192 && second === 168);
 }
 
 function stripIpv6Brackets(hostname: string): string {

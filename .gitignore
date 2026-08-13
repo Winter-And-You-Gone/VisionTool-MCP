@@ -42,6 +42,7 @@ tmp/
 temp/
 *.tmp
 *.bak
+input.txt
 
 # TypeScript缓存
 *.tsbuildinfo

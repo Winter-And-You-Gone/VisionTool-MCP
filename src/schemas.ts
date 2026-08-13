@@ -38,7 +38,9 @@ export type OpencodePastedImageInput = z.infer<typeof opencodePastedImageSchema>
 
 const commonVisionOptionsSchema = z.object({
   detail: z.enum(detailLevels).optional().default('medium'),
-  maxTokens: z.number().int().min(128).max(4096).optional().default(1024),
+  // 2048 而不是更小的值：Anthropic thinking 要求 budget_tokens >= 1024 且 < max_tokens，
+  // 默认 1024 时任何 reasoningEffort 预算都会被 effortToBudgetTokens 判为无效而静默丢弃。
+  maxTokens: z.number().int().min(128).max(4096).optional().default(2048),
   model: z.string().min(1).optional(),
   reasoningEffort: z.enum(reasoningEffortLevels).optional().default('medium'),
   _caller_model: z.string().min(1).optional()
@@ -114,10 +116,10 @@ const imageInputSchema = {
 
 const commonProperties = {
   detail: { type: 'string', enum: detailLevels, default: 'medium', description: 'How much visual detail to request from the vision model.' },
-  maxTokens: { type: 'integer', minimum: 128, maximum: 4096, default: 1024 },
+  maxTokens: { type: 'integer', minimum: 128, maximum: 4096, default: 2048 },
   model: { type: 'string', description: 'Optional provider model override. Defaults to VISIONTOOL_MODEL or the selected provider default.' },
   reasoningEffort: { type: 'string', enum: reasoningEffortLevels, default: 'medium', description: 'Reasoning effort for the upstream model (default medium). Passed as reasoning_effort (OpenAI) or thinking budget (Anthropic).' },
-  _caller_model: { type: 'string', description: '可选。调用方模型名；仅在设置了 VISIONTOOL_BLOCK_CALLER_PREFIXES 时用于黑名单校验。' }
+  _caller_model: { type: 'string', description: '可选。调用方模型名；仅在设置了 VISIONTOOL_BLOCK_CALLER_SUBSTRINGS 时用于黑名单校验。' }
 } as const;
 
 export const visionResultOutputSchema = {
@@ -196,13 +198,16 @@ export const toolInputSchemas = {
   }
 } as const;
 
+// 注意：upload_image 只接受 base64/mediaType/filename/_caller_model。
+// 不要在这里展开 commonProperties —— 对应的 zod uploadImageSchema 是 .strict() 的，
+// 多声明任何字段都会让客户端按 tools/list 传参时收到 InvalidParams（见 schemas 一致性测试）。
 export const uploadImageToolInputSchema = {
   type: 'object',
   properties: {
     base64: { type: 'string', description: 'Raw base64-encoded image data.' },
     mediaType: { type: 'string', enum: supportedMimeTypes, description: 'Image MIME type.' },
     filename: { type: 'string', description: 'Optional filename for reference (optional).' },
-    ...commonProperties
+    _caller_model: commonProperties._caller_model
   },
   required: ['base64', 'mediaType'],
   additionalProperties: false

@@ -30,20 +30,14 @@ VISIONTOOL_API_FORMAT=gemini VISIONTOOL_API_KEY=你的密钥 npm run dev
 
 ## MCP 客户端配置
 
-在 MCP 客户端配置中，将命令指向编译后的服务器：
+**所有配置统一放在项目根目录的 `.env` 文件中**（参考 [`.env.example`](.env.example) 复制为 `.env` 并编辑）。服务器启动时从项目根加载 `.env` 且以它为唯一来源（`override: true`），MCP 客户端的 `env` 块**不需要也不起作用**——避免客户端缓存旧配置导致行为漂移。客户端配置只需指向编译后的服务器：
 
 ```json
 {
   "mcpServers": {
     "visiontool": {
       "command": "node",
-      "args": ["X:/MCP/VisionToolMCP/dist/index.js"],
-      "env": {
-        "VISIONTOOL_API_KEY": "你的Gemini密钥",
-        "VISIONTOOL_API_FORMAT": "gemini",
-        "VISIONTOOL_MODEL": "gemini-2.5-flash",
-        "VISIONTOOL_BASE_URL": "https://generativelanguage.googleapis.com"
-      }
+      "args": ["X:/MCP/VisionToolMCP/dist/index.js"]
     }
   }
 }
@@ -57,7 +51,7 @@ VISIONTOOL_API_FORMAT=gemini VISIONTOOL_API_KEY=你的密钥 npm run dev
 |---------|------|--------|
 | `VISIONTOOL_API_FORMAT` | API 格式：`anthropic`、`openai` 或 `gemini` | `anthropic` |
 | `VISIONTOOL_API_KEY` | 统一 API 密钥，也可使用提供商特定的密钥（如 `ANTHROPIC_API_KEY`、`OPENAI_API_KEY`、`GEMINI_API_KEY`） | - |
-| `VISIONTOOL_MODEL` | 使用的模型 | `claude-opus-4-8` (Anthropic) / `gpt-4o-mini` (OpenAI) / `gemini-2.5-flash` (Gemini) |
+| `VISIONTOOL_MODEL` | 使用的模型 | `claude-opus-4-8` (Anthropic) / `gpt-5.6-terra` (OpenAI) / `gemini-2.5-flash` (Gemini) |
 | `VISIONTOOL_BASE_URL` | API 基础 URL | - |
 | `VISIONTOOL_TIMEOUT_MS` | 请求超时（毫秒） | `60000` |
 | `VISIONTOOL_MAX_IMAGE_BYTES` | 本地/base64 图像最大大小 | `5242880` |
@@ -67,9 +61,9 @@ VISIONTOOL_API_FORMAT=gemini VISIONTOOL_API_KEY=你的密钥 npm run dev
 | `VISIONTOOL_DISABLE_URL_INPUTS` | 设为 `1`/`true`/`yes`/`on` 时禁用图像 URL 输入 | `false` |
 | `VISIONTOOL_ALLOWED_URL_HOSTS` | 限制图像 URL host，逗号分隔；支持 `*.example.com` | 不限制 |
 | `VISIONTOOL_ALLOW_PRIVATE_URLS` | 允许 localhost/private IP 图像 URL 被发送给上游视觉模型 | `false` |
-| `VISIONTOOL_PROXY_URL` | 网络错误后重试使用的代理 URL | `HTTP_PROXY` / `HTTPS_PROXY` / `http://127.0.0.1:7890` |
+| `VISIONTOOL_PROXY_URL` | 网络错误后重试使用的代理 URL | `HTTP_PROXY` / `HTTPS_PROXY`（默认**不启用**代理 fallback） |
 | `VISIONTOOL_DISABLE_PROXY_FALLBACK` | 设为 `1`/`true`/`yes`/`on` 时关闭代理 fallback | `false` |
-| `VISIONTOOL_BLOCK_CALLER_PREFIXES` | 调用者模型名黑名单，用逗号分隔；设置后 `_caller_model` 变为必填，名字**包含**任一关键字的模型被拒绝（子串匹配，如 `gpt` 可挡 `gpt-4o`、`opencode/gpt-5.5`、`azure-gpt-5`） | 空（默认放行所有调用者） |
+| `VISIONTOOL_BLOCK_CALLER_SUBSTRINGS` | 调用者模型名黑名单，用逗号分隔；设置后 `_caller_model` 变为必填，名字**包含**任一关键字的模型被拒绝（子串匹配，如 `gpt` 可挡 `gpt-4o`、`opencode/gpt-5.5`、`azure-gpt-5`） | 空（默认放行所有调用者） |
 | `VISIONTOOL_UPLOAD_TTL_MS` | 上传图像的自动过期时间（毫秒） | `1800000` (30 分钟) |
 | `VISIONTOOL_ENABLE_OPENCODE` | 设为 `1`/`true`/`yes`/`on` 时启用 opencode 专属的 `opencode_pasted_image` 工具（自动检测 `~/.local/share/opencode/opencode.db`） | `false` |
 | `VISIONTOOL_OPENCODE_DB` | 显式指定 opencode 数据库路径；设置后同样启用 `opencode_pasted_image` 工具 | - |
@@ -84,7 +78,7 @@ VISIONTOOL_API_FORMAT=gemini VISIONTOOL_API_KEY=你的密钥 npm run dev
 
 ```bash
 # 永不允许 claude / gpt 系列模型调用
-VISIONTOOL_BLOCK_CALLER_PREFIXES=claude,gpt
+VISIONTOOL_BLOCK_CALLER_SUBSTRINGS=claude,gpt
 ```
 
 设置黑名单后：
@@ -141,7 +135,7 @@ VISIONTOOL_BLOCK_CALLER_PREFIXES=claude,gpt
 
 ## 工具调用示例
 
-所有工具默认无需 `_caller_model`（仅在设置了 `VISIONTOOL_BLOCK_CALLER_PREFIXES` 黑名单时才必填）；`reasoningEffort` 可选但**默认 `medium`**（可填 `low` / `medium` / `high` / `xhigh`）。
+所有工具默认无需 `_caller_model`（仅在设置了 `VISIONTOOL_BLOCK_CALLER_SUBSTRINGS` 黑名单时才必填）；`reasoningEffort` 可选但**默认 `medium`**（可填 `low` / `medium` / `high` / `xhigh`）。
 
 ### 图像上传（推荐）
 
@@ -208,6 +202,8 @@ VISIONTOOL_BLOCK_CALLER_PREFIXES=claude,gpt
 - **Gemini 格式**：映射为 `generationConfig.reasoningConfig.effort`。
 - 不传时该字段被省略，使用模型自身的默认推理强度。
 
+注意：各视觉工具默认 `maxTokens` 为 **2048**（`ocr_image` 2048、`compare_images` 1536），保证 Anthropic 格式下默认的 `reasoningEffort: medium` 预算（1536 token）始终有效；如果手动把 `maxTokens` 调低到 1365 以下，Anthropic 的 thinking 预算会因不满足 `>= 1024` 而被跳过。
+
 工具响应会同时包含可读文本和结构化对象。结构化对象字段为：
 
 ```json
@@ -240,7 +236,7 @@ VISIONTOOL_BLOCK_CALLER_PREFIXES=claude,gpt
 
 ## 网络与代理
 
-遇到可重试的网络错误时，服务器会先直连，再通过代理 fallback 重试。代理选择顺序为 `VISIONTOOL_PROXY_URL`、`HTTPS_PROXY`、`HTTP_PROXY`、`http://127.0.0.1:7890`。如果当前环境不需要代理 fallback，可设置 `VISIONTOOL_DISABLE_PROXY_FALLBACK=1`。
+遇到可重试的网络错误时，服务器会先直连，再通过代理 fallback 重试。代理**默认不启用**（不猜测任何本地代理端口，避免把带 API key 的请求发给无关的本机服务）；仅在显式设置了 `VISIONTOOL_PROXY_URL`（或环境中的 `HTTPS_PROXY` / `HTTP_PROXY`）时才启用，选择顺序为 `VISIONTOOL_PROXY_URL`、`HTTPS_PROXY`、`HTTP_PROXY`。设置 `VISIONTOOL_DISABLE_PROXY_FALLBACK=1` 可强制关闭。
 
 ## 开发
 

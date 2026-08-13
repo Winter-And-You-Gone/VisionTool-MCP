@@ -6,8 +6,13 @@ import {
   compareImagesSchema,
   describeImageSchema,
   ocrImageSchema,
-  toolInputSchemas
+  opencodePastedImageSchema,
+  toolInputSchemas,
+  uploadImageSchema,
+  uploadImageToolInputSchema,
+  opencodePastedImageToolInputSchema
 } from '../src/schemas.js';
+import type { z } from 'zod';
 
 const caller = { _caller_model: 'glm-4.5' };
 
@@ -19,7 +24,7 @@ test('describe_image accepts path input and defaults', () => {
 
   assert.equal(parsed.image.path, 'sample.png');
   assert.equal(parsed.detail, 'medium');
-  assert.equal(parsed.maxTokens, 1024);
+  assert.equal(parsed.maxTokens, 2048);
 });
 
 test('image input requires exactly one source selector', () => {
@@ -137,4 +142,26 @@ test('tool input schemas expose expected MCP tools', () => {
   assert.equal(toolInputSchemas.answer_about_image.required.includes('_caller_model'), false);
   assert.equal(toolInputSchemas.compare_images.required.includes('_caller_model'), false);
   assert.equal(toolInputSchemas.answer_about_image.properties.reasoningEffort.default, 'medium');
+});
+
+test('tool input JSON schemas match zod schemas field-for-field (no drift)', () => {
+  // Regression guard: tools/list advertises the hand-written JSON schemas, but
+  // call arguments are validated against the zod schemas (.strict()). If the two
+  // ever disagree, clients following tools/list get InvalidParams. Every zod
+  // tool schema must therefore expose exactly the same field set as its JSON
+  // counterpart.
+  const pairs: Array<{ name: string; zodSchema: z.ZodObject<z.ZodRawShape>; jsonSchema: { properties: Record<string, unknown> } }> = [
+    { name: 'describe_image', zodSchema: describeImageSchema, jsonSchema: toolInputSchemas.describe_image },
+    { name: 'ocr_image', zodSchema: ocrImageSchema, jsonSchema: toolInputSchemas.ocr_image },
+    { name: 'answer_about_image', zodSchema: answerAboutImageSchema, jsonSchema: toolInputSchemas.answer_about_image },
+    { name: 'compare_images', zodSchema: compareImagesSchema, jsonSchema: toolInputSchemas.compare_images },
+    { name: 'upload_image', zodSchema: uploadImageSchema, jsonSchema: uploadImageToolInputSchema },
+    { name: 'opencode_pasted_image', zodSchema: opencodePastedImageSchema, jsonSchema: opencodePastedImageToolInputSchema }
+  ];
+
+  for (const { name, zodSchema, jsonSchema } of pairs) {
+    const zodKeys = Object.keys(zodSchema.shape).sort();
+    const jsonKeys = Object.keys(jsonSchema.properties).sort();
+    assert.deepEqual(jsonKeys, zodKeys, `${name}: JSON schema properties must match zod schema keys`);
+  }
 });
