@@ -24,7 +24,7 @@
     "claude",
     "codex"
   ],
-  "license": "MIT",
+  "license": "LicenseRef-MITNC-1.0",
   "dependencies": {
     "@modelcontextprotocol/sdk": "1.29.0",
     "dotenv": "^16.6.1",
